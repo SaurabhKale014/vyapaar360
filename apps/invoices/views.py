@@ -7,9 +7,108 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework import status
 from apps.accounts.permissions import IsAdminOrCashier
 
-class InvoiceCreateView(APIView):
+class InvoiceListCreateView(APIView):
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsAdminOrCashier]
+
+    def get(self, request):
+
+        search = (request.GET.get("search") or "").strip()
+        page = max(int(request.GET.get("page", 1)), 1)
+        page_size = min(max(int(request.GET.get("page_size", 20)), 1), 100)
+        offset = (page - 1) * page_size
+
+        filters = []
+        params = []
+
+        if search:
+            if search.isdigit():
+                filters.append("i.id = %s")
+                params.append(int(search))
+            else:
+                filters.append(
+                    """
+                    (
+                        CONCAT(
+                            COALESCE(c.first_name, ''),
+                            ' ',
+                            COALESCE(c.last_name, '')
+                        ) LIKE %s
+                        OR c.phone_number LIKE %s
+                    )
+                    """
+                )
+                like = f"%{search}%"
+                params.extend([like, like])
+
+        where_clause = ""
+        if filters:
+            where_clause = "WHERE " + " AND ".join(filters)
+
+        with connection.cursor() as cursor:
+
+            cursor.execute(
+                f"""
+                SELECT COUNT(i.id)
+                FROM invoices_invoice i
+                LEFT JOIN customers_customer c
+                    ON i.customer_id = c.id
+                {where_clause}
+                """,
+                params,
+            )
+            total_count = cursor.fetchone()[0]
+
+            cursor.execute(
+                f"""
+                SELECT
+                    i.id,
+                    i.total_amount,
+                    i.payment_status,
+                    i.created_at,
+                    CONCAT(
+                        COALESCE(c.first_name, ''),
+                        ' ',
+                        COALESCE(c.last_name, '')
+                    ) AS customer_name,
+                    c.phone_number
+                FROM invoices_invoice i
+                LEFT JOIN customers_customer c
+                    ON i.customer_id = c.id
+                {where_clause}
+                ORDER BY i.created_at DESC
+                LIMIT %s OFFSET %s
+                """,
+                params + [page_size, offset],
+            )
+
+            rows = cursor.fetchall()
+
+        results = []
+
+        for row in rows:
+            customer_name = (row[4] or "").strip() or None
+            results.append(
+                {
+                    "invoice_id": row[0],
+                    "total_amount": float(row[1]),
+                    "payment_status": row[2],
+                    "created_at": row[3],
+                    "customer": {
+                        "name": customer_name,
+                        "phone_number": row[5],
+                    },
+                }
+            )
+
+        return Response(
+            {
+                "count": total_count,
+                "page": page,
+                "page_size": page_size,
+                "results": results,
+            }
+        )
 
     @transaction.atomic
     def post(self, request):
